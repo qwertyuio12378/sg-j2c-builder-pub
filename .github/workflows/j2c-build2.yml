@@ -1,0 +1,119 @@
+name: sg-j2c-build2
+
+on:
+  schedule:
+    - cron: '3,8,13,18,23,28,33,38,43,48,53,58 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sg-j2c-queue
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SB: https://gngcducutevgllbaejec.supabase.co
+      KEY: sb_publishable_i5npxDKfL83UBEDBBPm57A_WqqYeh-P
+      BUCKET: sg-j2c
+      NDK_VER: 25.2.9519653
+      ANDROID_HOME: /usr/local/lib/android/sdk
+    steps:
+      - name: Claim one queued job
+        id: claim
+        shell: bash
+        run: |
+          set -euo pipefail
+          resp=$(curl -fsS "$SB/rest/v1/sg_j2c_jobs?status=eq.queued&select=*&order=created_at.asc&limit=1" \
+            -H "apikey: $KEY" -H "Authorization: Bearer $KEY")
+          printf '%s' "$resp" > /tmp/job.json
+          n=$(python3 -c 'import json;print(len(json.load(open("/tmp/job.json"))))')
+          if [ "$n" = "0" ]; then
+            echo "no_job=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "no_job=false" >> "$GITHUB_OUTPUT"
+          python3 -c 'import json; j=json.load(open("/tmp/job.json"))[0]; print("job_id="+j["id"]); print("input_path="+j["input_path"])' >> "$GITHUB_OUTPUT"
+        # shellcheck disable=SC2086
+        continue-on-error: false
+
+      - name: Download source
+        if: steps.claim.outputs.no_job != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          JOB_ID='${{ steps.claim.outputs.job_id }}'
+          INPUT_PATH='${{ steps.claim.outputs.input_path }}'
+          curl -fsS "$SB/storage/v1/object/$BUCKET/$INPUT_PATH" \
+            -H "apikey: $KEY" -H "Authorization: Bearer $KEY" -o j2c.c
+          ls -l j2c.c
+
+      - name: Cache NDK
+        if: steps.claim.outputs.no_job != 'true'
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/lib/android/sdk/ndk/25.2.9519653
+          key: ndk-25.2.9519653-v1
+
+      - name: Install NDK
+        if: steps.claim.outputs.no_job != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -x "$ANDROID_HOME/ndk/$NDK_VER/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]; then
+            SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | head -n 1)
+            echo "sdkmanager=$SDKMANAGER"
+            "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install "ndk;$NDK_VER" > /tmp/ndk-install.log 2>&1 || { tail -60 /tmp/ndk-install.log; exit 1; }
+          fi
+          "$ANDROID_HOME/ndk/$NDK_VER/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version | head -2
+
+      - name: Compile 4 ABI
+        if: steps.claim.outputs.no_job != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK="$ANDROID_HOME/ndk/$NDK_VER/toolchains/llvm/prebuilt/linux-x86_64"
+          CLANG="$NDK/bin/clang"
+          SYSROOT="$NDK/sysroot"
+          rm -rf out && mkdir -p out
+          for spec in "aarch64-linux-android21 arm64-v8a" "armv7a-linux-androideabi21 armeabi-v7a" "i686-linux-android21 x86" "x86_64-linux-android21 x86_64"; do
+            set -- $spec
+            mkdir -p "out/$2"
+            "$CLANG" --target="$1" --sysroot="$SYSROOT" -shared -O2 -s -fPIC -fvisibility=default \
+              -Wl,-z,max-page-size=16384 \
+              -Wno-int-conversion -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast \
+              -o "out/$2/libjava2c.so" j2c.c
+            ls -l "out/$2/libjava2c.so"
+          done
+          (cd out && zip -q -r ../j2c.zip .)
+          ls -l j2c.zip
+
+      - name: Upload result and mark done
+        if: steps.claim.outputs.no_job != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          JOB_ID='${{ steps.claim.outputs.job_id }}'
+          curl -fsS -X POST "$SB/storage/v1/object/$BUCKET/out/$JOB_ID.zip" \
+            -H "apikey: $KEY" -H "Authorization: Bearer $KEY" \
+            -H "x-upsert: true" -H "Content-Type: application/zip" \
+            --data-binary @j2c.zip > /tmp/upload.json
+          curl -fsS -X PATCH "$SB/rest/v1/sg_j2c_jobs?id=eq.$JOB_ID" \
+            -H "apikey: $KEY" -H "Authorization: Bearer $KEY" \
+            -H "Content-Type: application/json" -H "Prefer: return=minimal" \
+            -d "{\"status\":\"done\",\"output_path\":\"out/$JOB_ID.zip\"}"
+          echo "done $JOB_ID"
+
+      - name: Mark error
+        if: failure() && steps.claim.outputs.no_job != 'true'
+        shell: bash
+        run: |
+          JOB_ID='${{ steps.claim.outputs.job_id }}'
+          curl -sS -X PATCH "$SB/rest/v1/sg_j2c_jobs?id=eq.$JOB_ID" \
+            -H "apikey: $KEY" -H "Authorization: Bearer $KEY" \
+            -H "Content-Type: application/json" -H "Prefer: return=minimal" \
+            -d "{\"status\":\"error\",\"error\":\"github actions build failed\"}" || true
